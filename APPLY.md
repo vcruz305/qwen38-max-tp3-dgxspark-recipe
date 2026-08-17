@@ -1,66 +1,69 @@
-# APPLY — Qwen3.8-Max multi-Spark
+# APPLY — Qwen3.8-Max on SparkInfer (TP3 + spec)
 
-## 0. Why not SparkInfer Kimi patches?
+## Engine lock
 
-The Kimi recipe’s `kimi_k3_dist_generate` + patches 0001–0026 target **Kimi-K3 Neuron** GGUF tensors (MLA/KDA/896 experts, K3 plan options).  
-`vcruz305/Qwen3.8-2.4T-A95B-GGUF` is **`qwen35moe`**. Loading it into the Kimi binary fails closed (wrong arch / missing caps).  
+**SparkInfer + patches 0001–0026 from**  
+`vcruz305/kimi-k3-neuron-tp3-dgxspark-recipe`  
 
-This recipe keeps the **ops shell** (3 hosts, fabric, local NVMe, monitors, sixcat) and swaps the engine to **llama.cpp RPC**.
+**Do not** use llama.cpp / ggml-rpc for this recipe.
 
-## 1. Pick quant
+## Base + patches
 
-| File | Size | On 3×128 GB |
-|---|---:|---|
-| `Qwen3.8-2.4T-A95B-k1024-IQ1_S-Q8.gguf` | ~285 GB | **GO** (tight) |
-| `Qwen3.8-2.4T-A95B-k1536-IQ1_S-Q8.gguf` | ~400 GB | **NO-GO** without 4th Spark / disk offload |
+Same as Kimi recipe [APPLY.md](https://github.com/vcruz305/kimi-k3-neuron-tp3-dgxspark-recipe/blob/main/APPLY.md):
 
-## 2. Free disk gates
+- Base: `7a9b77a043596157d74e4af376cf9f29f68ce368`
+- `git am` **0001–0026** (must include **0019** capability probe and **0021–0026** specdec)
+- Build: `cmake -S runtime -B build -DSPARKINFER_TP=ON -DCMAKE_CUDA_ARCHITECTURES=121`
+- Targets: `kimi_k3_dist_generate` (dist+spec), plus `qwen3_gguf_generate` for loader/config smoke
 
-- Main (download): ≥320 GB free  
-- Workers: only runtime package (~hundreds of MB) if using RPC  
-
-Always `findmnt -T <model_dir>` — must be local ext4, not fuse.sshfs.
-
-## 3. Build runtime (once)
+## Model
 
 ```bash
-# GB10 / SM121
-cmake -S llama.cpp -B build -DGGML_CUDA=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES=121
-cmake --build build -j --target llama-cli llama-server llama-bench rpc-server
-```
-
-Ship `bin/` + all `libggml*.so*` / `libllama*.so*` to every rank. md5 match.
-
-## 4. Download (main only)
-
-```bash
+export HF_XET_HIGH_PERFORMANCE=1
 hf download vcruz305/Qwen3.8-2.4T-A95B-GGUF \
   --include 'Qwen3.8-2.4T-A95B-k1024-IQ1_S-Q8.gguf' \
   --local-dir /home/victor/models/qwen38-max-k1024-iq1s-local
 ```
 
-Repo is gated — authenticated HF token required.
+Probed metadata: `general.architecture = qwen35moe`.
 
-## 5. Launch order
+## Spec decoding (from recipe)
 
-1. Start `rpc-server` on workers (fabric bind)  
-2. Start `llama-server` on main with `--rpc w1:50052,w2:50052`  
-3. Wait for `/health` or `/v1/models`  
-4. Warmup + timed smoke  
-5. sixcat-eval  
+User-facing flags on dist generate (after 0024–0026):
 
-## 6. sixcat
-
-```bash
-python -m sixcat --base-url http://127.0.0.1:8085/v1 \
-  --model <alias> --limit 20 --max-minutes 30 --out sixcat-qwen38-max.json
+```text
+--spec-draft 8
+--spec-ngram-min 1
+--spec-ngram-max 8
+--spec-min-occur 2
+--spec-majority 2/3
 ```
 
-Thinking: follow model card (Qwen3.8-Max may force thinking — do not claim “thinking off” if the template rejects it).
+Env:
 
-## 7. Self-heal
+```text
+SPARKINFER_K3_DIST_HEAD_BAND=1
+SPARKINFER_K3_PROJ_TOKS=8
+SPARKINFER_K3_MOE_WEPS=0
+SPARKINFER_K3_GRAPH=0
+NCCL_NVLS_ENABLE=0
+SPARKINFER_K3_PREFILL_CHUNK=16   # >= K
+```
 
-- Detached download + build with `status/*.json`  
-- Cron pollers every 5m  
-- Orchestrator advances phases only on real status transitions  
-- Never pkill unrelated fleet jobs (esp. leave busy Sparks alone)
+Kimi-qualified structured number **12.55 tok/s is not a Qwen claim** — re-bracket on this GGUF.
+
+## Qwen vs Kimi path note
+
+| Layer | Status |
+|---|---|
+| SparkInfer Qwen35 GGUF load (`qwen35.cpp`) | in tree |
+| TP weight_plan tensor names | qwen35-oriented |
+| Multi-Spark protocol + NCCL (0003–0012) | recipe |
+| Spec n-gram on dist generate (0021–0026) | recipe on `kimi_k3_dist_*` |
+| Qwen35 multi-Spark forward wired to dist generate | **required for this model size** |
+
+Single Spark (~128 GB) cannot resident-hold ~265 GiB. TP3 is mandatory.
+
+## Launch shape (ops)
+
+Mirror `scripts/k3_cluster.sh` / `scripts/spec_draft.sh` from the Kimi recipe with `MODEL=` pointing at the Qwen GGUF and ranks on 9f73/b610/78f1 fabric IPs.
